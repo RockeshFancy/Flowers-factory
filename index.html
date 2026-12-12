@@ -407,6 +407,7 @@ label.f{display:block;font-size:.82rem;font-weight:500;color:var(--plum);margin:
     </div>
   </div>
   <div class="admin-body">
+    <div id="modeNote" class="mode"></div>
     <div class="stats" id="stats"></div>
     <div class="tabs">
       <button class="on" data-tab="flowers">Flowers</button>
@@ -441,6 +442,12 @@ label.f{display:block;font-size:.82rem;font-weight:500;color:var(--plum);margin:
         <div style="font-size:.75rem;color:var(--muted);margin-top:4px">Leave empty to search by the address above.</div>
         <div class="acts"><button class="btn sm">Save Details</button></div>
       </form>
+
+      <div class="panel" id="cloudPass" hidden>
+        <h3>Change password</h3>
+        <p style="color:var(--muted);font-size:.9rem;margin-bottom:12px">We will email you a link to set a new password.</p>
+        <button type="button" class="btn sm" id="resetPw">Send password reset email</button>
+      </div>
 
       <form class="panel" id="passForm" autocomplete="off">
         <h3>Change login</h3>
@@ -479,6 +486,9 @@ label.f{display:block;font-size:.82rem;font-weight:500;color:var(--plum);margin:
 
 <div class="toast" id="toast"></div>
 
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script>
 /* ============ Helpers ============ */
 const $ = s => document.querySelector(s);
@@ -551,11 +561,30 @@ function seedFlowers(){
     ['Mixed Seasonal Bouquet','Bouquets',799,'bouquet',15,'A colourful mix of the best seasonal flowers.'],
     ['Tuberose (Rajnigandha)','Others',90,'bunch',22,'Sweetly scented tuberose sticks.']
   ];
-  return S.map((r,i)=>({id:'f'+(i+1),name:r[0],cat:r[1],price:r[2],unit:r[3],qty:r[4],desc:r[5],img:artFor(r[1]),hidden:false}));
+  return S.map((r,i)=>({id:'f'+(i+1),name:r[0],cat:r[1],price:r[2],unit:r[3],qty:r[4],desc:r[5],img:artFor(r[1]),hidden:false,ts:Date.now()-i}));
 }
-let settings = Object.assign({}, DEFAULT_SETTINGS, load('rb_settings', {}));
-let flowers  = load('rb_flowers', null);
-if (!flowers) { flowers = seedFlowers(); save('rb_flowers', flowers); }
+/* ============ Firebase (shared online storage) ============
+   Paste your Firebase settings below so the website works on ALL devices.
+   While the values still say PASTE..., the site runs in "local mode"
+   (data stays only in this browser). */
+const FIREBASE_CONFIG = {
+  apiKey: 'PASTE_API_KEY',
+  authDomain: 'PASTE_AUTH_DOMAIN',
+  projectId: 'PASTE_PROJECT_ID',
+  appId: 'PASTE_APP_ID'
+};
+const CLOUD = typeof firebase !== 'undefined' && !String(FIREBASE_CONFIG.apiKey).startsWith('PASTE');
+let fdb = null, fauth = null;
+if (CLOUD) {
+  firebase.initializeApp(FIREBASE_CONFIG);
+  fdb = firebase.firestore();
+  fauth = firebase.auth();
+  fauth.setPersistence(firebase.auth.Auth.Persistence.SESSION);
+}
+let loaded = !CLOUD;
+let settings = Object.assign({}, DEFAULT_SETTINGS, CLOUD ? {} : load('rb_settings', {}));
+let flowers  = CLOUD ? [] : load('rb_flowers', null);
+if (!CLOUD && !flowers) { flowers = seedFlowers(); save('rb_flowers', flowers); }
 let admin = load('rb_admin', DEFAULT_ADMIN);
 
 /* ============ Stock ============ */
@@ -598,6 +627,7 @@ function renderGrid(){
   if (sortBy === 'lo') list.sort((a,b)=>a.price-b.price);
   if (sortBy === 'hi') list.sort((a,b)=>b.price-a.price);
   if (sortBy === 'az') list.sort((a,b)=>a.name.localeCompare(b.name));
+  if (CLOUD && !loaded) { $('#count').textContent = ''; $('#grid').innerHTML = '<div class="empty">🌸 Loading flowers...</div>'; return; }
   $('#count').textContent = list.length + (list.length === 1 ? ' flower' : ' flowers') + ' available to view';
   if (!list.length){ $('#grid').innerHTML = '<div class="empty">🌼 No flowers found. Try a different search or category.</div>'; return; }
   $('#grid').innerHTML = list.map((f,i) => {
@@ -715,7 +745,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape'){ drawerSet(f
 
 /* ============ Admin: auth ============ */
 let idleT, fails = 0, lockUntil = 0;
-const isAuthed = () => sessionStorage.getItem('rb_auth') === '1';
+const isAuthed = () => CLOUD ? !!(fauth && fauth.currentUser) : sessionStorage.getItem('rb_auth') === '1';
 const IDLE_MS = 15 * 60 * 1000;
 function resetIdle(){ clearTimeout(idleT); if (isAuthed()) idleT = setTimeout(() => { logout(); toast('Logged out due to inactivity.'); }, IDLE_MS); }
 ['click','keydown','touchstart','mousemove'].forEach(ev => document.addEventListener(ev, () => { if (isAuthed()) resetIdle(); }, {passive:true}));
@@ -725,17 +755,20 @@ $('#adminLink').onclick = () => {
   if (isAuthed()) openAdmin(); else { $('#loginForm').reset(); $('#lerr').textContent = ''; $('#loginModal').hidden = false; setTimeout(() => $('#lu').focus(), 50); }
 };
 $('#loginCancel').onclick = () => $('#loginModal').hidden = true;
-$('#loginForm').addEventListener('submit', e => {
+$('#loginForm').addEventListener('submit', async e => {
   e.preventDefault();
   if (Date.now() < lockUntil){ $('#lerr').textContent = 'Too many attempts. Try again in a few seconds.'; return; }
-  if ($('#lu').value.trim() === admin.u && $('#lp').value === admin.p){
+  let ok = false;
+  if (CLOUD) { try { await fauth.signInWithEmailAndPassword($('#lu').value.trim(), $('#lp').value); ok = true; } catch (err) { ok = false; } }
+  else ok = $('#lu').value.trim() === admin.u && $('#lp').value === admin.p;
+  if (ok){
     fails = 0; sessionStorage.setItem('rb_auth', '1'); $('#loginModal').hidden = true; openAdmin();
   } else {
     fails++; $('#lerr').textContent = 'Incorrect username or password.';
     if (fails >= 5){ lockUntil = Date.now() + 30000; fails = 0; $('#lerr').textContent = 'Too many attempts. Locked for 30 seconds.'; }
   }
 });
-function logout(){ sessionStorage.removeItem('rb_auth'); clearTimeout(idleT); $('#adminView').hidden = true; document.body.style.overflow = ''; }
+function logout(){ sessionStorage.removeItem('rb_auth'); if (CLOUD && fauth) fauth.signOut(); clearTimeout(idleT); $('#adminView').hidden = true; document.body.style.overflow = ''; }
 $('#logoutBtn').onclick = () => { logout(); toast('Logged out.'); };
 $('#viewSite').onclick = () => { $('#adminView').hidden = true; document.body.style.overflow = ''; };
 
@@ -775,21 +808,38 @@ function renderAdmin(){
       </div>
     </div>`).join('') : '<div class="empty">No flowers yet. Click “Add Flower”.</div>';
 }
-function commit(){ if (save('rb_flowers', flowers)) { renderSite(); return true; } return false; }
+/* Save changes: up = ids of added/changed flowers, del = ids of deleted flowers */
+async function commit(up = [], del = []){
+  if (!CLOUD) { if (save('rb_flowers', flowers)) { renderSite(); return true; } return false; }
+  try {
+    const ops = [
+      ...up.map(id => flowers.find(x => x.id === id)).filter(Boolean)
+        .map(f => b => b.set(fdb.collection('flowers').doc(f.id), JSON.parse(JSON.stringify(f)))),
+      ...del.map(id => b => b.delete(fdb.collection('flowers').doc(id)))
+    ];
+    for (let i = 0; i < ops.length; i += 8) { const b = fdb.batch(); ops.slice(i, i + 8).forEach(op => op(b)); await b.commit(); }
+    return true;
+  } catch (e) { toast('Could not save. Check your internet or log in again.'); return false; }
+}
+async function persistSettings(){
+  if (!CLOUD) return save('rb_settings', settings);
+  try { await fdb.doc('settings/shop').set(JSON.parse(JSON.stringify(settings))); return true; }
+  catch (e) { toast('Could not save. Check your internet or log in again.'); return false; }
+}
 function quick(id, key, el){
   const f = flowers.find(x => x.id === id); if (!f) return;
   const v = Math.max(0, Math.round(Number(el.value)));
   if (!isFinite(v)) { el.value = f[key]; return; }
   f[key] = v; el.value = v;
-  commit(); updateStats();
+  commit([id]); updateStats();
   const s = $('#st-' + id); if (s) s.innerHTML = pillHTML(f);
   toast('Updated ' + f.name);
 }
-function toggleHide(id){ const f = flowers.find(x => x.id === id); f.hidden = !f.hidden; commit(); renderAdmin(); toast(f.hidden ? 'Hidden from customers' : 'Visible to customers'); }
+function toggleHide(id){ const f = flowers.find(x => x.id === id); f.hidden = !f.hidden; commit([id]); renderAdmin(); toast(f.hidden ? 'Hidden from customers' : 'Visible to customers'); }
 function delFlower(id){
   const f = flowers.find(x => x.id === id);
   if (!confirm('Delete "' + f.name + '" permanently?')) return;
-  flowers = flowers.filter(x => x.id !== id); commit(); renderAdmin(); toast('Deleted');
+  flowers = flowers.filter(x => x.id !== id); commit([], [id]); renderAdmin(); toast('Deleted');
 }
 $('#aSearch').addEventListener('input', renderAdmin);
 $('#addBtn').onclick = () => openForm();
@@ -829,16 +879,18 @@ $('#fmFile').addEventListener('change', async e => {
   try { formImg = await compress(file); imgChanged = true; $('#fmPrev').src = formImg; }
   catch (err) { $('#fmErr').textContent = 'Could not read that image. Try another photo.'; }
 });
-$('#flowerForm').addEventListener('submit', e => {
+$('#flowerForm').addEventListener('submit', async e => {
   e.preventDefault();
   const name = $('#fmName').value.trim(), price = Number($('#fmPrice').value), qty = Number($('#fmQty').value);
   if (!name) { $('#fmErr').textContent = 'Please enter a name.'; return; }
   if (!(price >= 0) || !(qty >= 0)) { $('#fmErr').textContent = 'Enter a valid price and quantity.'; return; }
   const data = { name, cat:$('#fmCat').value, unit:$('#fmUnit').value.trim(), price:Math.round(price), qty:Math.round(qty), desc:$('#fmDesc').value.trim(), hidden:$('#fmHide').checked, img:formImg };
   const backup = JSON.stringify(flowers);
+  let tid = editId;
   if (editId) Object.assign(flowers.find(x => x.id === editId), data);
-  else flowers.unshift(Object.assign({ id:'f' + Date.now().toString(36) + Math.floor(Math.random()*999) }, data));
-  if (!commit()) { flowers = JSON.parse(backup); return; }
+  else { tid = 'f' + Date.now().toString(36) + Math.floor(Math.random()*999); flowers.unshift(Object.assign({ id:tid, ts:Date.now() }, data)); }
+  if (CLOUD) toast('Saving...');
+  if (!(await commit([tid]))) { flowers = JSON.parse(backup); return; }
   $('#flowerModal').hidden = true; renderAdmin(); toast(editId ? 'Flower updated' : 'Flower added');
 });
 
@@ -848,11 +900,11 @@ function fillSettings(){
   $('#sLow').value = settings.lowStock; $('#sAddr').value = settings.address; $('#sHours').value = settings.hours; $('#sMap').value = settings.mapLink || '';
   $('#pUser').value = admin.u;
 }
-$('#shopForm').addEventListener('submit', e => {
+$('#shopForm').addEventListener('submit', async e => {
   e.preventDefault();
   settings = { shopName:$('#sShop').value.trim() || DEFAULT_SETTINGS.shopName, whatsapp:$('#sWa').value.replace(/\D/g,''),
     phone:$('#sPhone').value.trim(), address:$('#sAddr').value.trim(), hours:$('#sHours').value.trim(), mapLink:$('#sMap').value.trim(), lowStock:Math.max(1, Number($('#sLow').value) || 10) };
-  if (save('rb_settings', settings)) { renderSite(); renderAdmin(); toast('Shop details saved'); }
+  if (await persistSettings()) { renderSite(); renderAdmin(); toast('Shop details saved'); }
 });
 $('#passForm').addEventListener('submit', e => {
   e.preventDefault();
@@ -869,15 +921,24 @@ $('#exportBtn').onclick = () => {
 $('#importFile').addEventListener('change', e => {
   const file = e.target.files[0]; if (!file) return;
   const r = new FileReader();
-  r.onload = () => { try {
+  r.onload = async () => { try {
       const d = JSON.parse(r.result);
       if (!Array.isArray(d.flowers)) throw 0;
-      flowers = d.flowers; if (d.settings) settings = Object.assign({}, DEFAULT_SETTINGS, d.settings);
-      save('rb_flowers', flowers); save('rb_settings', settings); renderSite(); renderAdmin(); fillSettings(); toast('Backup restored');
+      const oldIds = flowers.map(f => f.id);
+      flowers = d.flowers.map((f, i) => Object.assign({ ts: Date.now() - i }, f));
+      if (d.settings) settings = Object.assign({}, DEFAULT_SETTINGS, d.settings);
+      toast('Restoring...');
+      await commit(flowers.map(f => f.id), oldIds.filter(id => !flowers.some(f => f.id === id)));
+      await persistSettings(); renderSite(); renderAdmin(); fillSettings(); toast('Backup restored');
     } catch (err) { toast('That file is not a valid backup.'); } };
   r.readAsText(file); e.target.value = '';
 });
-$('#resetBtn').onclick = () => {
+$('#resetBtn').onclick = async () => {
+  if (CLOUD) {
+    if (!confirm('Add the sample flowers to your shop? You can edit or delete them later.')) return;
+    const add = seedFlowers().map((f, i) => Object.assign(f, { id:'s' + Date.now().toString(36) + i }));
+    flowers = [...add, ...flowers]; await commit(add.map(f => f.id)); renderAdmin(); toast('Sample flowers added'); return;
+  }
   if (!confirm('This replaces all flowers with the sample data. Continue?')) return;
   flowers = seedFlowers(); commit(); renderAdmin(); toast('Sample data restored');
 };
@@ -886,7 +947,35 @@ $('#resetBtn').onclick = () => {
 ['loginModal','flowerModal'].forEach(id => $('#' + id).addEventListener('mousedown', e => { if (e.target.id === id) $('#' + id).hidden = true; }));
 
 /* ============ Start ============ */
+function setupMode(){
+  const n = $('#modeNote');
+  n.textContent = CLOUD ? '☁️ Online mode: changes are saved to the cloud and appear on every device.'
+    : '⚠️ Local mode: changes are saved only in this browser. Add your Firebase settings (see the setup steps) so all devices can see your flowers.';
+  n.className = 'mode ' + (CLOUD ? 'ok' : 'warn');
+  $('#passForm').hidden = CLOUD; $('#cloudPass').hidden = !CLOUD;
+  $('#bkNote').textContent = CLOUD ? 'Your flowers are stored online. You can download a copy, or restore one (for example from the older single-device version).'
+    : 'Your data is saved in this browser. Download a backup regularly.';
+  $('#resetBtn').textContent = CLOUD ? 'Add Sample Flowers' : 'Reset to Sample Data';
+  $('label[for="lu"]').textContent = CLOUD ? 'Email' : 'Username';
+}
+$('#resetPw').onclick = async () => {
+  try { await fauth.sendPasswordResetEmail(fauth.currentUser.email); toast('Password reset email sent.'); }
+  catch (e) { toast('Could not send the email.'); }
+};
 renderSite();
+setupMode();
+if (CLOUD) {
+  const adminOpen = () => !$('#adminView').hidden;
+  fdb.collection('flowers').onSnapshot(snap => {
+    flowers = snap.docs.map(d => d.data()).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    loaded = true; renderSite();
+    if (adminOpen()) { if (document.activeElement && document.activeElement.closest('#alist')) updateStats(); else renderAdmin(); }
+  }, () => { loaded = true; renderSite(); toast('Could not load flowers. Check your internet connection.'); });
+  fdb.doc('settings/shop').onSnapshot(s => {
+    settings = Object.assign({}, DEFAULT_SETTINGS, s.exists ? s.data() : {});
+    renderSite(); if (adminOpen()) updateStats();
+  });
+}
 if (isAuthed()) { /* stay on public site after refresh; admin opens from menu */ resetIdle(); }
 </script>
 </body>
